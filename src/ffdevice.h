@@ -65,6 +65,9 @@ private:
         int block[2] = { -1, -1 };
         std::vector<BYTE> sent[SentCount];
 
+        // Strength as last sent (0..10000, after the effect and page gains), for rumble sticks, see UpdateRumble
+        LONG strength = 0;
+
         // Playback
         bool started = false;
         DWORD startTick = 0, loops = 1, lastUse = 0;
@@ -93,6 +96,8 @@ private:
     bool Operation(int slot, USAGE op, DWORD loops);
     bool Control(USAGE command);
     bool IsPlaying(Effect& e);
+    bool SendDeviceGain(LONG gain);
+    void UpdateRumble();
     Effect* Find(DWORD handle);
     void DestroyAll();
 
@@ -109,6 +114,11 @@ private:
     ParamMemory memory_;
     int constantSize_ = 2, periodicSize_ = 12, conditionSize_ = 8, envelopeSize_ = 14;
     int deviceSlots_ = 0;  // effects the stick can hold
+    // The 3D Rumble Force runs its motor at the same strength for any effect magnitude; only the device gain
+    // changes it. On such a stick the strength of the strongest playing effect goes out as the device gain.
+    bool rumble_ = false;
+    LONG gameGain_ = DI_FFNOMINALMAX;  // device gain the game asked for
+    LONG sentGain_ = -1;               // device gain last sent to a rumble stick
     DWORD nextHandle_ = 1, useCounter_ = 0;
     Settings settings_;
 };

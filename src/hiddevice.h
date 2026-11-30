@@ -94,6 +94,8 @@ public:
     PHIDP_PREPARSED_DATA Preparsed() const { return preparsed_; }
     const HIDP_CAPS& Caps() const { return caps_; }
     USHORT VersionNumber() const { return attributes_.VersionNumber; }
+    USHORT VendorId() const { return attributes_.VendorID; }
+    USHORT ProductId() const { return attributes_.ProductID; }
     bool LogicalRange(HIDP_REPORT_TYPE type, USAGE page, USAGE usage, LONG& min, LONG& max) const;
 
     // State input report

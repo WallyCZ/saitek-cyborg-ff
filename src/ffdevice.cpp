@@ -1,4 +1,5 @@
 #include "ffdevice.h"
+#include "devices.h"
 #include "log.h"
 #include <algorithm>
 #include <math.h>
@@ -125,6 +126,14 @@ HRESULT FFDevice::Open(const wchar_t* path)
     memory_.Reset(ramSize, alignment);
     if (hid_.DeviceManaged())
         Log("device managed effect memory: up to %d effects", maxEffects);
+    rumble_ = false;
+    for (const auto& d : g_devices)
+        if (d.vendorId == hid_.VendorId() && d.productId == hid_.ProductId())
+            rumble_ = d.rumble;
+    gameGain_ = Nominal;
+    sentGain_ = -1;
+    if (rumble_)
+        Log("rumble motor: effect strength goes out as the device gain");
     settings_ = Settings::Load();
     stopWatcher_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     watcher_ = CreateThread(nullptr, 0, SettingsWatcher, this, 0, nullptr);
@@ -177,6 +186,7 @@ void FFDevice::WatchSettings()
         for (Effect* e : slots_)
             if (e && SUCCEEDED(SendEffect(*e)))
                 resent++;
+        UpdateRumble();
         Log("settings changed: gain %lu, springs %lu, dampers %lu; %d effects updated", settings_.gain,
             settings_.springGain, settings_.damperGain, resent);
     }
@@ -209,11 +219,37 @@ void FFDevice::GetVersions(LPDIDRIVERVERSIONS versions)
 HRESULT FFDevice::SetGain(DWORD gain)
 {
     Lock lock(lock_);
-    if (!hid_.ids.deviceGain)
+    gameGain_ = Clamp((LONG)gain, 0, Nominal);
+    if (rumble_) {
+        UpdateRumble();
         return DI_OK;
+    }
+    return SendDeviceGain(gameGain_) ? DI_OK : DIERR_GENERIC;
+}
+
+bool FFDevice::SendDeviceGain(LONG gain)
+{
+    if (!hid_.ids.deviceGain)
+        return true;
     OutputReport report(hid_, hid_.ids.deviceGain);
-    report.Scaled(usage::PagePid, usage::DeviceGain, Clamp((LONG)gain, 0, Nominal));
-    return hid_.Send(report) ? DI_OK : DIERR_GENERIC;
+    report.Scaled(usage::PagePid, usage::DeviceGain, gain);
+    return hid_.Send(report);
+}
+
+// Rumble sticks: the device gain carries the strength of the strongest playing effect, times the game's gain.
+// Nothing playing (or only zero forces) turns the motor off.
+void FFDevice::UpdateRumble()
+{
+    if (!rumble_ || !hid_.IsOpen())
+        return;
+    LONG strongest = 0;
+    for (auto& [handle, e] : effects_)
+        if (IsPlaying(*e))
+            strongest = std::max(strongest, e->strength);
+    // In whole percent: finer steps than the stick resolves would only send more reports
+    LONG gain = MulDiv(gameGain_, strongest, Nominal) / 100 * 100;
+    if (gain != sentGain_ && SendDeviceGain(gain))
+        sentGain_ = gain;
 }
 
 HRESULT FFDevice::SendCommand(DWORD command)
@@ -232,10 +268,13 @@ HRESULT FFDevice::SendCommand(DWORD command)
         if (!session_)
             session_ = CreateEventW(nullptr, TRUE, FALSE, SessionEventName);
         settings_ = Settings::Load();
+        sentGain_ = -1;  // the reset may have restored the stick's own gain
+        UpdateRumble();
         return DI_OK;
     case DISFFC_STOPALL:
         for (auto& [handle, e] : effects_)
             e->started = false;
+        UpdateRumble();
         return Control(usage::StopAllEffects) ? DI_OK : DIERR_GENERIC;
     case DISFFC_PAUSE:
         return Control(usage::DevicePause) ? DI_OK : DIERR_GENERIC;
@@ -454,7 +493,9 @@ HRESULT FFDevice::Download(DWORD effectType, LPDWORD handle, LPCDIEFFECT effect,
     *handle = e->handle;
     Log("download effect %lu type %02X flags %08lX slot %d -> %08lX", e->handle, e->type, flags, e->slot, hr);
     if (SUCCEEDED(hr) && (flags & DIEP_START))
-        hr = Start(e->handle, 0, 1);
+        hr = Start(e->handle, 0, 1);  // updates the rumble strength
+    else
+        UpdateRumble();
     return hr;
 }
 
@@ -466,6 +507,7 @@ HRESULT FFDevice::Destroy(DWORD handle)
         return DIERR_INVALIDPARAM;
     Unload(*e);
     effects_.erase(handle);
+    UpdateRumble();
     Log("destroy effect %lu", handle);
     return DI_OK;
 }
@@ -491,12 +533,16 @@ HRESULT FFDevice::Start(DWORD handle, DWORD mode, DWORD count)
             other->started = false;
     // Loop count 255 makes the stick repeat the effect until it is stopped
     DWORD loops = count == INFINITE || count > 254 ? 255 : count;
-    if (!Operation(e->slot, (mode & DIES_SOLO) ? usage::OpStartSolo : usage::OpStart, loops))
-        return DIERR_GENERIC;
     e->started = true;
     e->startTick = GetTickCount();
     e->loops = count;
     e->lastUse = ++useCounter_;
+    UpdateRumble();  // the rumble strength first, so the motor starts at the right one
+    if (!Operation(e->slot, (mode & DIES_SOLO) ? usage::OpStartSolo : usage::OpStart, loops)) {
+        e->started = false;
+        UpdateRumble();
+        return DIERR_GENERIC;
+    }
     return DI_OK;
 }
 
@@ -507,6 +553,7 @@ HRESULT FFDevice::Stop(DWORD handle)
     if (!e)
         return DIERR_INVALIDPARAM;
     e->started = false;
+    UpdateRumble();
     if (e->slot < 0)
         return DI_OK;
     return Operation(e->slot, usage::OpStop, 0) ? DI_OK : DIERR_GENERIC;
@@ -709,6 +756,7 @@ HRESULT FFDevice::SendEffect(Effect& e)
     ULONG envelopeOffset = 0xFFFF;  // "no envelope"
     bool ok = true;
 
+    e.strength = 0;
     if (IsCondition(e.type)) {
         const DICONDITION* given = reinterpret_cast<const DICONDITION*>(e.params.data());
         size_t count = e.params.size() / sizeof(DICONDITION);
@@ -749,6 +797,7 @@ HRESULT FFDevice::SendEffect(Effect& e)
                 magnitude = -magnitude;
                 direction = (direction + 18000) % 36000;
             }
+            e.strength = labs(magnitude);
             OutputReport r(hid_, hid_.ids.constant);
             Block(r, e, 0)
                 .Scaled(usage::PagePid, usage::Magnitude, magnitude);
@@ -776,6 +825,7 @@ HRESULT FFDevice::SendEffect(Effect& e)
             }
             magnitude = Clamp(magnitude, 0, Nominal);
             offset = Clamp(offset, -(Nominal - magnitude), Nominal - magnitude);
+            e.strength = magnitude + labs(offset);
             OutputReport r(hid_, hid_.ids.periodic);
             Block(r, e, 0)
                 .Scaled(usage::PagePid, usage::Magnitude, magnitude)
@@ -793,6 +843,9 @@ HRESULT FFDevice::SendEffect(Effect& e)
                 .Scaled(usage::PagePid, usage::FadeLevel, Clamp(scale((LONG)e.envelope.dwFadeLevel), 0, Nominal));
             ok &= SendIfChanged(e, SentParam1, r);
             envelopeOffset = e.block[1];
+            // An explosion starts or ends louder than it sustains: the motor follows its loudest part
+            e.strength = std::max({ e.strength, Clamp(scale((LONG)e.envelope.dwAttackLevel), 0, Nominal),
+                                    Clamp(scale((LONG)e.envelope.dwFadeLevel), 0, Nominal) });
         } else if (hid_.DeviceManaged() && !e.sent[SentParam1].empty() && hid_.ids.envelope) {
             // The stick keeps an effect's envelope until told otherwise: clear the one sent before
             OutputReport r(hid_, hid_.ids.envelope);
